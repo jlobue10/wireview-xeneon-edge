@@ -133,7 +133,7 @@ impl Reader {
             source,
             port: port.filter(|p| !p.is_empty()),
             bridge_url: bridge_url.filter(|u| !u.is_empty()),
-            secrets: SecretStore::default(),
+            secrets: SecretStore::from_env(),
             serial: Mutex::default(),
             bridge: Mutex::default(),
             hwinfo: Box::new(hwinfo::read_wireview),
@@ -296,7 +296,10 @@ impl Reader {
             }
             let fetched = match self.secrets.get(false) {
                 Some(secret) => fetch_bridge(url, &secret),
-                None => Err(format!("no bridge secret at {}", self.secrets.path().display())),
+                None => Err(match self.secrets.path() {
+                    Some(p) => format!("no bridge secret at {}", p.display()),
+                    None => "no bridge secret location (set HOME or WIREVIEW_BRIDGE_SECRET)".into(),
+                }),
             };
             match fetched {
                 Ok(data) => {
@@ -626,12 +629,12 @@ mod tests {
             reply(&body, Some(bridge_sign(&secret, nonce, &body)))
         });
         let store = secret_file("ok", &secret);
-        let r = reader(Source::Bridge, url, SecretStore::at(store.path()));
+        let r = reader(Source::Bridge, url, SecretStore::at(store.path().unwrap()));
         let out = r.read();
         assert!(out.ok, "{out:?} / {:?}", r.bridge_error());
         assert_eq!(out.source, "bridge");
         assert!(out.age_s.is_some_and(|a| a.abs() < 2.0));
-        std::fs::remove_file(store.path()).unwrap();
+        std::fs::remove_file(store.path().unwrap()).unwrap();
     }
 
     #[test]
@@ -671,7 +674,7 @@ mod tests {
             ),
         ];
         for (name, make) in cases {
-            let r = reader(Source::Bridge, fake_bridge(make), SecretStore::at(store.path()));
+            let r = reader(Source::Bridge, fake_bridge(make), SecretStore::at(store.path().unwrap()));
             let out = r.read();
             assert!(!out.ok && out.status.as_deref() == Some("Bridge offline"), "{name}: {out:?}");
             assert!(
@@ -680,7 +683,7 @@ mod tests {
                 r.bridge_error()
             );
         }
-        std::fs::remove_file(store.path()).unwrap();
+        std::fs::remove_file(store.path().unwrap()).unwrap();
     }
 
     #[test]
@@ -699,7 +702,7 @@ mod tests {
         let store = secret_file("retry", &secret);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api/wireview", l.local_addr().unwrap());
-        let r = reader(Source::Bridge, url, SecretStore::at(store.path()));
+        let r = reader(Source::Bridge, url, SecretStore::at(store.path().unwrap()));
         thread::spawn(move || {
             // First connection: close without an answer. A second one must not come.
             drop(l.accept());
@@ -709,7 +712,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(!r.read().ok);
         assert!(t0.elapsed() < Duration::from_millis(100));
-        std::fs::remove_file(store.path()).unwrap();
+        std::fs::remove_file(store.path().unwrap()).unwrap();
     }
 
     #[test]

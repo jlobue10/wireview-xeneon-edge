@@ -89,14 +89,21 @@ fn main() -> ExitCode {
         (None, _) => Statics::Embedded,
     };
 
-    let secrets = SecretStore::default();
+    let secrets = SecretStore::from_env();
     let secret = secrets.get(true);
     if secret.is_none() {
-        wireview_core::say!(
-            "WARNING: cannot create the bridge secret at {}; other programs will not trust this bridge \
-             and will keep the COM port to themselves.",
-            secrets.path().display()
-        );
+        match secrets.path() {
+            Some(p) => wireview_core::say!(
+                "WARNING: cannot create the bridge secret at {}; other programs will not trust this bridge \
+                 and will keep the COM port to themselves.",
+                p.display()
+            ),
+            None => wireview_core::say!(
+                "WARNING: cannot determine where to keep the bridge secret (no home directory in the \
+                 environment); set WIREVIEW_BRIDGE_SECRET. Other programs will not trust this bridge \
+                 and will keep the COM port to themselves."
+            ),
+        }
     }
 
     // Created before the port is bound, so a bad log folder is refused

@@ -21,43 +21,58 @@ const MIN_SECRET_LEN: usize = 32;
 const NONCE_BYTES: usize = 16;
 
 /// Per-user file holding the bridge secret (override: `WIREVIEW_BRIDGE_SECRET`).
-pub fn bridge_secret_path() -> PathBuf {
-    if let Some(p) = std::env::var_os(SECRET_ENV).filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
+///
+/// `None` when the environment determines no per-user location: no override,
+/// and neither `XDG_CONFIG_HOME`/`LOCALAPPDATA` nor a home directory to fall
+/// back on. Callers must not invent one (the working directory, for example):
+/// a secret there could be pre-created or read by another local user, and the
+/// HMAC would then vouch for impostor bridge replies.
+pub fn bridge_secret_path() -> Option<PathBuf> {
+    secret_path_in(|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from))
+}
+
+/// The resolution behind [`bridge_secret_path`], with the environment
+/// injected so tests can exercise it without touching process state.
+fn secret_path_in(var: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = var(SECRET_ENV) {
+        return Some(p);
     }
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = || var("HOME").or_else(|| var("USERPROFILE")).unwrap_or_else(|| PathBuf::from("."));
+    let home = || var("HOME").or_else(|| var("USERPROFILE"));
     let base = if cfg!(windows) {
-        var("LOCALAPPDATA").unwrap_or_else(|| home().join("AppData").join("Local"))
+        var("LOCALAPPDATA").or_else(|| home().map(|h| h.join("AppData").join("Local")))
     } else {
-        var("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"))
-    };
-    base.join("wireview").join("bridge.secret")
+        var("XDG_CONFIG_HOME").or_else(|| home().map(|h| h.join(".config")))
+    }?;
+    Some(base.join("wireview").join("bridge.secret"))
 }
 
 /// Reads the secret file, remembering it until the file's mtime changes.
 #[derive(Debug)]
 pub struct SecretStore {
-    path: PathBuf,
+    path: Option<PathBuf>,
     cache: Mutex<Option<(SystemTime, Vec<u8>)>>,
 }
 
-impl Default for SecretStore {
-    fn default() -> Self {
-        Self::at(bridge_secret_path())
-    }
-}
-
 impl SecretStore {
-    pub fn at(path: impl Into<PathBuf>) -> Self {
+    /// The store at [`bridge_secret_path`]. When the environment determines no
+    /// location, [`SecretStore::path`] is `None` and every [`SecretStore::get`]
+    /// returns `None`: nothing is read from or written to the working directory.
+    pub fn from_env() -> Self {
         SecretStore {
-            path: path.into(),
+            path: bridge_secret_path(),
             cache: Mutex::new(None),
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        SecretStore {
+            path: Some(path.into()),
+            cache: Mutex::new(None),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// The shared secret, or `None` when the file is missing or unreadable.
@@ -66,8 +81,9 @@ impl SecretStore {
     /// owner-only permissions where the platform honours them. The client
     /// never creates it, so a missing file simply means "trust no bridge".
     pub fn get(&self, create: bool) -> Option<Vec<u8>> {
+        let path = self.path.as_deref()?;
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        match fs::metadata(&self.path) {
+        match fs::metadata(path) {
             Ok(meta) => {
                 let mtime = meta.modified().ok()?;
                 if let Some((at, secret)) = cache.as_ref()
@@ -75,7 +91,7 @@ impl SecretStore {
                 {
                     return Some(secret.clone());
                 }
-                let data = match fs::read(&self.path) {
+                let data = match fs::read(path) {
                     Ok(data) => data.trim_ascii().to_vec(),
                     // Windows byte-range locks can reject this optimistic
                     // read while another creator still holds the file. A
@@ -98,14 +114,14 @@ impl SecretStore {
             }
             Err(_) => return None,
         }
-        let data = self.load_or_create().ok()?;
-        let mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok()?;
+        let data = self.load_or_create(path).ok()?;
+        let mtime = fs::metadata(path).and_then(|m| m.modified()).ok()?;
         *cache = Some((mtime, data.clone()));
         Some(data)
     }
 
-    fn load_or_create(&self) -> std::io::Result<Vec<u8>> {
-        if let Some(dir) = self.path.parent() {
+    fn load_or_create(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
         let mut opts = fs::OpenOptions::new();
@@ -119,7 +135,7 @@ impl SecretStore {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&self.path)?;
+        let mut f = opts.open(path)?;
         fs4::FileExt::lock(&f)?;
         let mut existing = Vec::new();
         f.read_to_end(&mut existing)?;
@@ -226,19 +242,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wireview-auth-{}", new_nonce().unwrap()));
         let store = SecretStore::at(dir.join("nested").join("bridge.secret"));
         assert_eq!(store.get(false), None);
-        assert!(!store.path().exists());
+        assert!(!store.path().unwrap().exists());
         let secret = store.get(true).expect("created");
         assert_eq!(secret.len(), 64);
         assert_eq!(store.get(false), Some(secret.clone()));
-        assert_eq!(SecretStore::at(store.path()).get(false), Some(secret));
+        assert_eq!(SecretStore::at(store.path().unwrap()).get(false), Some(secret));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(store.path()).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(store.path().unwrap()).unwrap().permissions().mode() & 0o777, 0o600);
         }
         // A too-short file is not a secret; only the bridge replaces it.
-        fs::write(store.path(), b"short").unwrap();
-        let fresh = SecretStore::at(store.path());
+        fs::write(store.path().unwrap(), b"short").unwrap();
+        let fresh = SecretStore::at(store.path().unwrap());
         assert_eq!(fresh.get(false), None);
         assert_eq!(fresh.get(true).map(|s| s.len()), Some(64));
         fs::remove_dir_all(dir).unwrap();
@@ -274,5 +290,41 @@ mod tests {
             assert!(keys.iter().all(|key| key == &disk));
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn secret_location_is_never_the_working_directory() {
+        // Nothing in the environment: no location, rather than "./…".
+        assert_eq!(secret_path_in(|_| None), None);
+        // The override wins even when no home directory exists.
+        let only_override = |k: &str| (k == SECRET_ENV).then_some(PathBuf::from("/run/wireview.secret"));
+        assert_eq!(secret_path_in(only_override), Some(PathBuf::from("/run/wireview.secret")));
+        // A home directory is the per-user fallback location.
+        let home = PathBuf::from("/home/tester");
+        let only_home = |k: &str| (k == "HOME").then_some(home.clone());
+        let base = if cfg!(windows) {
+            home.join("AppData").join("Local")
+        } else {
+            home.join(".config")
+        };
+        assert_eq!(secret_path_in(only_home), Some(base.join("wireview").join("bridge.secret")));
+        // XDG_CONFIG_HOME / LOCALAPPDATA win over the home fallback.
+        let with_xdg = |k: &str| match k {
+            "XDG_CONFIG_HOME" | "LOCALAPPDATA" => Some(PathBuf::from("/xdg")),
+            "HOME" => Some(home.clone()),
+            _ => None,
+        };
+        assert_eq!(secret_path_in(with_xdg), Some(PathBuf::from("/xdg/wireview/bridge.secret")));
+    }
+
+    #[test]
+    fn an_unlocatable_store_reads_and_creates_nothing() {
+        let store = SecretStore {
+            path: None,
+            cache: Mutex::new(None),
+        };
+        assert_eq!(store.path(), None);
+        assert_eq!(store.get(false), None);
+        assert_eq!(store.get(true), None);
     }
 }
