@@ -1,6 +1,6 @@
 #!/bin/sh
 # Isolated regression checks for install.sh. HOME is a temporary directory and curl,
-# systemctl, sudo and udevadm are stubs that record their calls; only `--version` of the
+# systemctl, systemd-run, sudo and udevadm are stubs that record their calls; only `--version` of the
 # binary already built by Cargo is really executed. Run after `cargo build` or `cargo test`.
 set -eu
 
@@ -37,6 +37,12 @@ cat >"$STUBS/systemctl" <<'EOF'
 #!/bin/sh
 echo "$*" >>"$CALLS/systemctl"
 EOF
+cat >"$STUBS/systemd-run" <<'EOF'
+#!/bin/sh
+# The sandbox check: record it, then pass or fail as the case asks.
+echo "$*" >>"$CALLS/systemd-run"
+[ "${SYSTEMD_RUN_FAILS:-0}" = 0 ] || exit 1
+EOF
 cat >"$STUBS/sudo" <<'EOF'
 #!/bin/sh
 echo "$*" >>"$CALLS/sudo"
@@ -69,7 +75,7 @@ fresh() {
 run() {
     RC=0
     env -i PATH="$STUBS:$PATH" HOME="$CASE/home" CALLS="$CASE/calls" WIREVIEW_UDEV_RULE="$RULE" \
-        SUMS_HASH="${SUMS_HASH:-}" SUDO_FAILS="${SUDO_FAILS:-0}" "$@" >"$OUT" 2>&1 || RC=$?
+        SUMS_HASH="${SUMS_HASH:-}" SUDO_FAILS="${SUDO_FAILS:-0}" SYSTEMD_RUN_FAILS="${SYSTEMD_RUN_FAILS:-0}" "$@" >"$OUT" 2>&1 || RC=$?
 }
 ok() { [ "$RC" = 0 ] || { cat "$OUT" >&2; fail "$1 (exit $RC)"; }; }
 has() { grep -q -- "$2" "$1" || { cat "$1" >&2; fail "$3"; }; }
@@ -86,10 +92,11 @@ has "$UNIT" "ExecStart=\"$DIR/wireview-bridge\"\$" 'unit does not run the instal
 has "$UNIT" '^Restart=always$' 'unit must restart an exited bridge'
 has "$UNIT" '^WantedBy=default.target$' 'unit must start at login'
 has "$UNIT" '^NoNewPrivileges=true$' 'unit must not allow privilege escalation'
+has "$UNIT" '^RestrictAddressFamilies=AF_INET AF_INET6$' 'unit must limit sockets to TCP'
 has "$UNIT" '^CapabilityBoundingSet=$' 'unit must drop all capabilities'
 has "$UNIT" '^ProtectSystem=full$' 'unit must keep system paths read-only'
 has "$UNIT" '^PrivateTmp=true$' 'unit must not share /tmp'
-has "$UNIT" '^RestrictAddressFamilies=AF_INET AF_INET6$' 'unit must limit sockets to TCP'
+has "$CASE/calls/systemd-run" "^--user --quiet --wait --collect .*-p ProtectSystem=full .*$DIR/wireview-bridge --version\$" 'sandbox check did not run the installed binary under the sandbox'
 has "$CASE/calls/systemctl" '^--user enable wireview-bridge.service$' 'service not enabled'
 hasnt "$CASE/calls/systemctl" 'restart' '--no-start still started the service'
 has "$RULE" 'ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", TAG+="uaccess"' 'udev rule lacks uaccess'
@@ -158,5 +165,20 @@ ok 'in-place install'
 has "$OUT" 'STILL TO DO' 'a failed udev step must be pointed out'
 has "$OUT" "sudo install -m 644 $CASE/home/bridge/70-wireview.rules $RULE" 'manual udev command missing'
 [ ! -e "$RULE" ] || fail 'rule written although sudo failed'
+
+# 7. Where a user service cannot be sandboxed with namespaces (the check fails, as on
+#    Ubuntu), the unit keeps the privilege-free lines only, so the service still starts.
+fresh
+SYSTEMD_RUN_FAILS=1
+run sh "$INSTALLER" --ref v9.9.9 --sha256 "$HASH" --no-start
+SYSTEMD_RUN_FAILS=0
+ok 'install without namespace sandbox'
+has "$OUT" 'using the reduced sandbox' 'the reduced sandbox must be announced'
+has "$UNIT" '^NoNewPrivileges=true$' 'reduced unit lost NoNewPrivileges'
+has "$UNIT" '^RestrictAddressFamilies=AF_INET AF_INET6$' 'reduced unit lost the socket limit'
+for line in CapabilityBoundingSet PrivateTmp ProtectSystem ProtectKernelTunables ProtectKernelModules ProtectKernelLogs ProtectControlGroups; do
+    hasnt "$UNIT" "^$line=" "reduced unit still carries $line"
+done
+has "$UNIT" '^WantedBy=default.target$' 'reduced unit is incomplete'
 
 echo "installer.test.sh: all $N cases passed"
