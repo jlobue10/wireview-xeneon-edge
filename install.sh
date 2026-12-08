@@ -233,6 +233,22 @@ ExecStart=$EXEC
 # taken; either way start it again.
 Restart=always
 RestartSec=5
+# Sandbox: the bridge needs loopback TCP, its serial device and its own files, and
+# nothing else. ProtectSystem=full keeps $HOME writable for the CSV log; the syscall
+# filter, W^X and PrivateDevices are left out because serial ioctls and the device
+# node could not be verified against real hardware here.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
 
 [Install]
 WantedBy=default.target
