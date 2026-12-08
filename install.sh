@@ -219,8 +219,41 @@ EXEC=$(unit_quote "$DIR/$NAME")
 [ "$LOG" = 0 ] || EXEC="$EXEC --csv-log $(unit_quote "$LOG_DIR")"
 [ -z "$EXTRA_ARGS" ] || EXEC="$EXEC $(printf '%s' "$EXTRA_ARGS" | sed 's/%/%%/g')"
 
+# The rest of the sandbox needs a user namespace, which a user service only gets where
+# the system grants unprivileged ones. Ubuntu's AppArmor default and some hardened
+# kernels restrict them, and there a unit carrying these lines may not start at all. So the
+# installed binary is run once under exactly these lines, and they are written only if it
+# started. ProtectSystem=full keeps $HOME writable for the CSV log; a syscall filter, W^X
+# and PrivateDevices are left out because the serial ioctls and the device node could not
+# be verified against real hardware.
+NAMESPACE_SANDBOX='CapabilityBoundingSet=
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true'
+namespace_sandbox_works() {
+    command -v systemd-run >/dev/null 2>&1 || return 1
+    set -- --user --quiet --wait --collect -p RuntimeMaxSec=20
+    while IFS= read -r line; do
+        set -- "$@" -p "$line"
+    done <<LINES
+$NAMESPACE_SANDBOX
+LINES
+    systemd-run "$@" "$DIR/$NAME" --version >/dev/null 2>&1
+}
+
 SERVICE=0
 if have_systemd; then
+    if namespace_sandbox_works; then
+        UNIT_NAMESPACE_SANDBOX="# Filesystem and capability confinement (the sandbox check passed at install time).
+$NAMESPACE_SANDBOX"
+    else
+        UNIT_NAMESPACE_SANDBOX='# Filesystem and capability confinement is left out: this system does not let a user
+# service create the namespace it needs. Run the installer again if that changes.'
+        say 'This system does not allow full sandboxing of a user service; using the reduced sandbox'
+    fi
     mkdir -p "$(dirname "$UNIT_PATH")"
     cat >"$UNIT_PATH" <<EOF
 [Unit]
@@ -233,6 +266,14 @@ ExecStart=$EXEC
 # taken; either way start it again.
 Restart=always
 RestartSec=5
+# Sandbox: the bridge needs loopback TCP, its serial device and its own files, and
+# nothing else. These lines need no namespace, so they are always written.
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+$UNIT_NAMESPACE_SANDBOX
 
 [Install]
 WantedBy=default.target
