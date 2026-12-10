@@ -1,6 +1,7 @@
 //! The widget pages: compiled into the executable, or read from a directory
 //! when `--static-dir` asks for that.
 
+use crate::http::Body;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ pub enum Statics {
 pub enum Found {
     File {
         content_type: &'static str,
-        data: Vec<u8>,
+        data: Body,
     },
     NotFound,
     /// The path resolves outside the root.
@@ -81,7 +82,7 @@ fn embedded_file(path: &str) -> Found {
     match hit {
         Some((name, data)) => Found::File {
             content_type: content_type(name),
-            data: data.to_vec(),
+            data: Body::Static(data),
         },
         None => Found::NotFound,
     }
@@ -120,7 +121,7 @@ fn disk_file(root: &std::path::Path, path: &str) -> Found {
         Ok(n) if n as u64 > MAX_STATIC_BYTES => Found::TooLarge,
         Ok(_) => Found::File {
             content_type: content_type(&target.to_string_lossy()),
-            data,
+            data: Body::Owned(data),
         },
         Err(_) => Found::NotFound,
     }
@@ -131,7 +132,7 @@ mod tests {
     use super::*;
 
     fn is_html(f: Found) -> bool {
-        matches!(f, Found::File { content_type, ref data } if content_type.starts_with("text/html") && !data.is_empty())
+        matches!(f, Found::File { content_type, ref data } if content_type.starts_with("text/html") && !data.as_bytes().is_empty())
     }
 
     #[test]
