@@ -7,7 +7,7 @@
 #   curl -fsSL .../install.sh | sh -s -- --kiosk          # options go after "sh -s --"
 #
 # Exactly one reviewed build:
-#   sh install.sh --ref v2.8.1 --sha256 <hash from the release notes>
+#   sh install.sh --ref v2.8.2 --sha256 <hash from the release notes>
 #
 # With a wireview-bridge binary next to this script (a source build, or a download you
 # verified yourself) that binary is installed and nothing is downloaded.
