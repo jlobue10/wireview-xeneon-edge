@@ -4,6 +4,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -148,7 +149,24 @@ pub fn parse_head(head: &[u8]) -> Result<Request, ReadError> {
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(&'static str, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Body {
+    Static(&'static [u8]),
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl Body {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Static(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
 }
 
 fn reason(status: u16) -> &'static str {
@@ -171,14 +189,14 @@ impl Response {
         Response {
             status,
             headers: Vec::new(),
-            body: Vec::new(),
+            body: Body::Static(b""),
         }
     }
 
     /// A plain-text error saying why.
     pub fn error(status: u16, why: &str) -> Self {
         let mut r = Response::new(status);
-        r.body = format!("{status} {}: {why}\n", reason(status)).into_bytes();
+        r.body = Body::Owned(format!("{status} {}: {why}\n", reason(status)).into_bytes());
         r.header("Content-Type", "text/plain; charset=utf-8");
         r
     }
@@ -203,11 +221,11 @@ impl Response {
             }
         }
         if self.status != 204 {
-            out += &format!("Content-Length: {}\r\n", self.body.len());
+            out += &format!("Content-Length: {}\r\n", self.body.as_bytes().len());
         }
         out += "\r\n";
         write_until(stream, out.as_bytes(), deadline)?;
-        write_until(stream, &self.body, deadline)?;
+        write_until(stream, self.body.as_bytes(), deadline)?;
         let _ = stream.shutdown(Shutdown::Write);
         Ok(())
     }

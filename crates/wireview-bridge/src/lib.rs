@@ -32,7 +32,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use wireview_core::auth::{AUTH_HEADER, bridge_sign, valid_nonce};
 use wireview_core::{CsvLog, Reader, Readings, Watchdog, unix_time, watchdog};
 
-use crate::http::{ReadError, Repeated, Request, Response, read_request};
+use crate::http::{Body, ReadError, Repeated, Request, Response, read_request};
 use crate::statics::Found;
 pub use crate::statics::Statics;
 
@@ -471,11 +471,11 @@ fn with_cors(mut r: Response, origin: Option<&str>) -> Response {
     r
 }
 
-fn json(state: &State, body: Vec<u8>, nonce: Option<&str>, origin: Option<&str>) -> Response {
+fn json(state: &State, body: Body, nonce: Option<&str>, origin: Option<&str>) -> Response {
     let mut r = Response::new(200);
     r.header("Content-Type", "application/json");
     if let (Some(nonce), Some(secret)) = (nonce.filter(|n| valid_nonce(n)), &state.secret) {
-        r.header(AUTH_HEADER, bridge_sign(secret, nonce, &body));
+        r.header(AUTH_HEADER, bridge_sign(secret, nonce, body.as_bytes()));
     }
     r.body = body;
     with_cors(r, origin)
@@ -494,8 +494,8 @@ fn respond(state: &State, req: &Request) -> Response {
         return with_cors(Response::new(204), origin);
     }
     match req.path.as_str() {
-        "/api/wireview" | "/api/wireview/" => json(state, readings_json(state).to_vec(), req.query_param("nonce"), origin),
-        "/api/health" => json(state, br#"{"ok":true}"#.to_vec(), None, origin),
+        "/api/wireview" | "/api/wireview/" => json(state, Body::Shared(readings_json(state)), req.query_param("nonce"), origin),
+        "/api/health" => json(state, Body::Static(br#"{"ok":true}"#), None, origin),
         path => match state.statics.get(path) {
             Found::File { content_type, data } => {
                 let mut r = Response::new(200);
